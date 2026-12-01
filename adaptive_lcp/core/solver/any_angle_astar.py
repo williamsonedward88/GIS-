@@ -13,7 +13,7 @@ import time
 
 import numpy as np
 
-from .astar import NEIGHBORS
+from .astar import NEIGHBORS, _is_identity_direction
 from .base import Solver
 from ..types import PathProblem, PathResult
 from ..cost.segment_cost import segment_cost, trace_segment_cost
@@ -53,7 +53,7 @@ class AnyAngleAStarSolver(Solver):
 
         goal_cells = {to_cell(x, y) for (x, y) in goals}
         goal_pts = [center(r, c) for (r, c) in goal_cells]
-        cmin = grid.min_cost
+        cmin = grid.min_cost if _is_identity_direction(dm) else 0.0
 
         if len(goal_pts) == 1:
             gx, gy = goal_pts[0]
@@ -69,21 +69,29 @@ class AnyAngleAStarSolver(Solver):
         g = {}
         parent = {}
         anchors = {}
+        source_entry = {}
         heap = []
         k = 0
 
-        for (x, y) in starts:
+        for x, y in starts:
             r, c = to_cell(x, y)
-            cx, cy = center(r, c)
-            enter = segment_cost((x, y), (cx, cy), grid, dm)
-            if not math.isfinite(enter):
-                enter = 0.0
+            entry_point = (x, y)
+            cell_center = center(r, c)
+
+            enter = 0.0
+            if entry_point != cell_center:
+                enter = segment_cost(entry_point, cell_center, grid, dm)
+                if not math.isfinite(enter):
+                    continue
+
             if enter < g.get((r, c), math.inf):
                 g[(r, c)] = enter
                 parent[(r, c)] = None
-                anchors[(r, c)] = (x, y)
+                anchors[(r, c)] = cell_center
+                source_entry[(r, c)] = entry_point
                 heapq.heappush(heap, (enter + h(r, c), k, enter, r, c))
                 k += 1
+
 
         closed = set()
         visited = 0
@@ -113,31 +121,24 @@ class AnyAngleAStarSolver(Solver):
 
                 nb_center = center(nr, nc)
 
-                # === Theta* 跨接（DDA 一次搞定视线 + 成本） ===
-                if p is not None:
-                    p_anchor = anchors.get(p, center(p[0], p[1]))
-                    cross, ok = trace_segment_cost(p_anchor, nb_center, grid, dm)
-                    if ok:
-                        ng = g[p] + cross
-                        if ng < g.get((nr, nc), INF):
-                            g[(nr, nc)] = ng
-                            parent[(nr, nc)] = p
-                            anchors[(nr, nc)] = nb_center
-                            push(heap, (ng + h(nr, nc), k, ng, nr, nc))
-                            k += 1
-                            continue
+                # Compare both feasible ways to reach the neighbor.
+                step_cost, step_ok = trace_segment_cost(s_anchor, nb_center, grid, dm)
+                best_cost = gc + step_cost if step_ok else INF
+                best_parent = (r, c)
 
-                # === 标准 8 邻域回退（同样 DDA） ===
-                cur_anchor = anchors.get((r, c), center(r, c))
-                step, ok2 = trace_segment_cost(cur_anchor, nb_center, grid, dm)
-                if not ok2:
-                    continue
-                ng = gc + step
-                if ng < g.get((nr, nc), INF):
-                    g[(nr, nc)] = ng
-                    parent[(nr, nc)] = (r, c)
+                if p is not None:
+                    cross_cost, cross_ok = trace_segment_cost(anchors[p], nb_center, grid, dm)
+                    if cross_ok:
+                        cross_total = g[p] + cross_cost
+                        if cross_total <= best_cost:
+                            best_cost = cross_total
+                            best_parent = p
+
+                if best_cost < g.get((nr, nc), INF):
+                    g[(nr, nc)] = best_cost
+                    parent[(nr, nc)] = best_parent
                     anchors[(nr, nc)] = nb_center
-                    push(heap, (ng + h(nr, nc), k, ng, nr, nc))
+                    push(heap, (best_cost + h(nr, nc), k, best_cost, nr, nc))
                     k += 1
 
         rt = time.perf_counter() - t0
@@ -152,17 +153,36 @@ class AnyAngleAStarSolver(Solver):
             cur = parent[cur]
         cells.reverse()
 
-        path = [anchors.get(cells[0], center(cells[0][1], cells[0][0]))]
-        for cell in cells[1:]:
-            path.append(center(cell[1], cell[0]))
-        end_pt = next(((x, y) for (x, y) in goals if to_cell(x, y) == cells[-1]),
-                      center(cells[-1][1], cells[-1][0]))
+        path = [source_entry[cells[0]]] + [center(r, c) for r, c in cells]
+        end_pt = next(
+            ((x, y) for x, y in goals if to_cell(x, y) == cells[-1]),
+            center(*cells[-1]),
+        )
         path.append(end_pt)
 
-        length = sum(math.hypot(path[i + 1][0] - path[i][0],
-                                path[i + 1][1] - path[i][1])
-                     for i in range(len(path) - 1))
+        goal_center = center(*found)
+        tail_cost = 0.0
+        if goal_center != end_pt:
+            tail_cost = segment_cost(goal_center, end_pt, grid, dm)
+            if not math.isfinite(tail_cost):
+                return PathResult(
+                    ok=False,
+                    solver=self.name,
+                    visited=visited,
+                    runtime=rt,
+                    message="终点连接不可通行",
+                )
 
-        return PathResult(ok=True, path=path, total_cost=g[found],
-                          length=length, visited=visited, runtime=rt,
-                          solver=self.name)
+        length = sum(
+            math.hypot(x2 - x1, y2 - y1)
+            for (x1, y1), (x2, y2) in zip(path, path[1:])
+        )
+        return PathResult(
+            ok=True,
+            path=path,
+            total_cost=g[found] + tail_cost,
+            length=length,
+            visited=visited,
+            runtime=rt,
+            solver=self.name,
+        )
