@@ -85,10 +85,6 @@ class AdaptiveLCPDialog(QDialog):
         layout = QVBoxLayout(self)
         form = QFormLayout()
 
-        self.cmb_cost = QComboBox()
-        self.cmb_cost.addItems(['来自 DEM 自动生成', '已有成本栅格'])
-        form.addRow('成本来源：', self.cmb_cost)
-
         self.cmb_pref = QComboBox()
         self.cmb_pref.addItems(['自动', '快速', '平衡', '高精度'])
         form.addRow('求解模式：', self.cmb_pref)
@@ -107,7 +103,7 @@ class AdaptiveLCPDialog(QDialog):
         layout.addLayout(btns)
 
     def on_run(self):
-        # MVP：先接 core/solver，后面再接 io/ 读真实 DEM
+        # MVP：先接 core/solver，后面再接 io/ 读成本栅格
         QMessageBox.information(
             self, '提示',
             '界面骨架已就绪。下一步接入 io/raster_loader 和 core/solver。'
@@ -278,53 +274,6 @@ def line_of_sight(p0, p1, grid, step_frac: float = 0.5) -> bool:
         return False
     rows, cols, _, _ = res
     return bool(np.all(np.isfinite(grid.cost[rows, cols])))
-'''
-
-# ---------- core/cost/cost_builder.py ----------
-FILES["adaptive_lcp/core/cost/cost_builder.py"] = '''"""从坡度/土地利用/道路合成基础成本 C0。
-
-第一版先实现坡度 + 归一化加权，土地利用与道路留接口。
-"""
-from __future__ import annotations
-
-import numpy as np
-
-from ..types import CostGrid, GeoTransform
-
-
-def normalize(arr: np.ndarray, lo: float = 0.0, hi: float = 1.0) -> np.ndarray:
-    v = np.isfinite(arr)
-    if not v.any():
-        return np.zeros_like(arr, dtype=np.float32)
-    a = arr.copy().astype(np.float64)
-    mn, mx = a[v].min(), a[v].max()
-    if mx - mn < 1e-12:
-        a[v] = lo
-    else:
-        a[v] = lo + (a[v] - mn) / (mx - mn) * (hi - lo)
-    a[~v] = np.inf
-    return a.astype(np.float32)
-
-
-def build_c0(slope_deg: np.ndarray,
-             landuse: np.ndarray | None = None,
-             road: np.ndarray | None = None,
-             w_slope: float = 0.6,
-             w_landuse: float = 0.3,
-             w_road: float = 0.1,
-             gt: GeoTransform | None = None) -> CostGrid:
-    """坡度越陡成本越高，返回范围约 [1.0, 1.0 + 权重和] 的成本栅格。"""
-    c = 1.0 + w_slope * normalize(slope_deg, 0.0, 1.0).astype(np.float64)
-    if landuse is not None:
-        c = c + w_landuse * normalize(landuse, 0.0, 1.0)
-    if road is not None:
-        # 道路降低成本的语义，这里先按"距离越小越好"处理
-        c = c - w_road * normalize(road, 0.0, 1.0)
-    c = np.clip(c, 0.1, None).astype(np.float32)
-    c[~np.isfinite(slope_deg)] = np.inf
-    if gt is None:
-        gt = GeoTransform(0.0, 1.0, 0.0, -1.0)
-    return CostGrid(cost=c, gt=gt, name="c0")
 '''
 
 # ---------- core/geometry/__init__.py ----------
@@ -609,16 +558,6 @@ def load_cost_layer(layer) -> CostGrid:
 
     return CostGrid(cost=cost, gt=gt,
                     crs_wkt=layer.crs().toWkt(), name=layer.name())
-'''
-
-# ---------- io/terrain.py ----------
-FILES["adaptive_lcp/io/terrain.py"] = '''"""调用 QGIS Processing 计算坡度/坡向，返回 numpy 数组。"""
-
-
-def slope_as_array(dem_layer):
-    # TODO(A): 使用 processing.run("qgis:slope", {...}) 或 gdal:slope
-    # 结果图层 -> io.raster_loader 复用读数组逻辑
-    raise NotImplementedError
 '''
 
 # ---------- io/output_writer.py ----------

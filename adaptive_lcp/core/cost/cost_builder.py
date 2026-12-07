@@ -1,93 +1,42 @@
-"""从坡度/土地利用/道路合成基础成本 C0。
-
-第一版先实现坡度 + 归一化加权，土地利用与道路留接口。
-"""
+"""对已有成本栅格应用可选的禁行阈值。"""
 from __future__ import annotations
 
 import numpy as np
 
-from ..types import CostGrid, GeoTransform
+from ..types import CostGrid
 
 
-def normalize(arr: np.ndarray, lo: float = 0.0, hi: float = 1.0) -> np.ndarray:
-    v = np.isfinite(arr)
-    if not v.any():
-        return np.zeros_like(arr, dtype=np.float32)
-    a = arr.copy().astype(np.float64)
-    mn, mx = a[v].min(), a[v].max()
-    if mx - mn < 1e-12:
-        a[v] = lo
-    else:
-        a[v] = lo + (a[v] - mn) / (mx - mn) * (hi - lo)
-    a[~v] = np.inf
-    return a.astype(np.float32)
+def apply_cost_threshold(grid: CostGrid, max_cost: float | None) -> CostGrid:
+    """把成本 > max_cost 的像元标记为不可通行（inf）。
 
+    - max_cost 为 None 或非有限值 → 原样返回（不过滤）
+    - max_cost <= 0 → 全部视为不可通行（用于"什么都不允许"的边界测试）
+    - 阈值是开区间语义：cost > max_cost 才禁行，等于阈值时仍可通行
 
-def build_c0(slope_deg: np.ndarray,
-             landuse: np.ndarray | None = None,
-             road: np.ndarray | None = None,
-             w_slope: float = 0.6,
-             w_landuse: float = 0.3,
-             w_road: float = 0.1,
-             gt: GeoTransform | None = None) -> CostGrid:
-    """坡度越陡成本越高，返回范围约 [1.0, 1.0 + 权重和] 的成本栅格。"""
-    c = 1.0 + w_slope * normalize(slope_deg, 0.0, 1.0).astype(np.float64)
-    if landuse is not None:
-        c = c + w_landuse * normalize(landuse, 0.0, 1.0)
-    if road is not None:
-        # 道路降低成本的语义，这里先按"距离越小越好"处理
-        c = c - w_road * normalize(road, 0.0, 1.0)
-    c = np.clip(c, 0.1, None).astype(np.float32)
-    c[~np.isfinite(slope_deg)] = np.inf
-    if gt is None:
-        gt = GeoTransform(0.0, 1.0, 0.0, -1.0)
-    return CostGrid(cost=c, gt=gt, name="c0")
-# 从 DEM 数组到 CostGrid"的便利入口
-def build_c0_from_dem(slope_deg: np.ndarray,
-                       gt: GeoTransform,
-                       landuse: np.ndarray | None = None,
-                       road: np.ndarray | None = None,
-                       w_slope: float = 1.5,
-                       w_landuse: float = 0.3,
-                       w_road: float = 0.1,
-                       crs_wkt: str = "") -> CostGrid:
-    """从 DEM 派生的坡度数组构建成本栅格，透传 crs。"""
-    grid = build_c0(slope_deg, landuse, road,
-                    w_slope, w_landuse, w_road, gt)
-    grid.crs_wkt = crs_wkt
-    return grid
-def build_c0_from_dem(slope_deg: np.ndarray,
-                       gt: GeoTransform,
-                       landuse: np.ndarray | None = None,
-                       road: np.ndarray | None = None,
-                       w_slope: float = 1.5,
-                       w_landuse: float = 0.3,
-                       w_road: float = 0.1,
-                       crs_wkt: str = "") -> CostGrid:
-    """从 DEM 派生的坡度数组构建成本栅格，透传 crs。"""
-    grid = build_c0(slope_deg, landuse, road,
-                    w_slope, w_landuse, w_road, gt)
-    grid.crs_wkt = crs_wkt
-    return grid
-def build_c0_from_dem(slope_deg: np.ndarray,
-                       gt: GeoTransform,
-                       landuse: np.ndarray | None = None,
-                       road: np.ndarray | None = None,
-                       w_slope: float = 1.5,
-                       w_landuse: float = 0.3,
-                       w_road: float = 0.1,
-                       crs_wkt: str = "") -> CostGrid:
-    """从坡度数组构建成本栅格，透传 gt 和 crs。
-
-    返回的 CostGrid 成本范围约 [1.0, 1.0 + 权重和]，
-    NaN（DEM 无效区）会变成 inf。
+    返回同一个 CostGrid 对象（原地修改），但为方便链式调用同时返回它。
     """
-    grid = build_c0(slope_deg, landuse, road,
-                    w_slope, w_landuse, w_road, gt)
-    grid.crs_wkt = crs_wkt
+    if max_cost is None:
+        return grid
+    try:
+        t = float(max_cost)
+    except (TypeError, ValueError):
+        return grid
+    if not np.isfinite(t):
+        return grid
 
-    # 明确：原始 DEM 上的 NaN 必须变成不可通行
-    bad = ~np.isfinite(slope_deg)
-    grid.cost[bad] = np.inf
+    if t <= 0:
+        grid.cost[:] = np.inf
+    else:
+        grid.cost[grid.cost > t] = np.inf
 
     return grid
+
+
+def threshold_summary(grid: CostGrid, max_cost: float | None) -> str:
+    """返回一句可读的阈值说明，用于日志。"""
+    if max_cost is None or not np.isfinite(max_cost):
+        valid = int(np.isfinite(grid.cost).sum())
+        return f"未启用阈值，可通行像元 {valid:,}"
+    blocked = int(np.isinf(grid.cost).sum())
+    valid = int(np.isfinite(grid.cost).sum())
+    return f"阈值 {max_cost:g}，可通行像元 {valid:,}，禁行像元 {blocked:,}"

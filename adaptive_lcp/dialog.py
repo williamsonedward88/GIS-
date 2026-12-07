@@ -14,6 +14,7 @@ from qgis.PyQt.QtWidgets import (
     QPushButton, QMessageBox, QFormLayout, QDoubleSpinBox,
     QGroupBox, QProgressBar, QRadioButton, QButtonGroup,
     QLineEdit, QFileDialog, QApplication, QWidget, QFrame,
+    QCheckBox,
 )
 from qgis.PyQt.QtCore import Qt
 from qgis.core import QgsProject, QgsRasterLayer, QgsMessageLog
@@ -21,14 +22,11 @@ from qgis.gui import QgsMapToolEmitPoint
 
 from .core.types import PathProblem
 from .core.geometry.entry_exit_handler import boundary_to_candidates
-from .core.cost.cost_builder import build_c0_from_dem
+from .core.cost.cost_builder import apply_cost_threshold, threshold_summary
 from .core.solver.registry import get_solver
 from .core.analysis.algorithm_selector import select_solver
 from .io.raster_loader import load_cost_layer
-from .io.terrain import slope_as_array
-from .io.output_writer import (
-    write_raster, load_raster_to_qgis, result_to_layer,
-)
+from .io.output_writer import result_to_layer
 
 LOG_TAG = "AdaptiveLCP"
 
@@ -68,7 +66,7 @@ class AdaptiveLCPDialog(QDialog):
         layout = QVBoxLayout(self)
 
         # ---------- ① 数据 ----------
-        g_data = QGroupBox("① 数据")
+        g_data = QGroupBox("① 成本栅格")
         v_data = QVBoxLayout(g_data)
 
         # 来源切换
@@ -89,11 +87,11 @@ class AdaptiveLCPDialog(QDialog):
         self.w_project = QWidget()
         r = QHBoxLayout(self.w_project)
         r.setContentsMargins(0, 0, 0, 0)
-        self.cmb_dem = QComboBox()
+        self.cmb_cost_layer = QComboBox()
         self.btn_refresh = QPushButton("刷新")
         self.btn_refresh.clicked.connect(self._refresh_layers)
         r.addWidget(QLabel("图层："))
-        r.addWidget(self.cmb_dem, 1)
+        r.addWidget(self.cmb_cost_layer, 1)
         r.addWidget(self.btn_refresh)
         v_data.addWidget(self.w_project)
 
@@ -102,7 +100,7 @@ class AdaptiveLCPDialog(QDialog):
         r2 = QHBoxLayout(self.w_file)
         r2.setContentsMargins(0, 0, 0, 0)
         self.edit_path = QLineEdit()
-        self.edit_path.setPlaceholderText("选择 .tif / .img / .vrt 文件")
+        self.edit_path.setPlaceholderText("选择已计算好的 .tif / .img / .vrt 成本栅格")
         self.btn_browse = QPushButton("浏览…")
         self.btn_browse.clicked.connect(self._browse_file)
         r2.addWidget(QLabel("文件："))
@@ -112,17 +110,6 @@ class AdaptiveLCPDialog(QDialog):
         self.w_file.setVisible(False)
 
         self.radio_project.toggled.connect(self._on_mode_changed)
-
-        # 数据类型
-        self.cmb_source = QComboBox()
-        self.cmb_source.addItems([
-            "来自 DEM 自动生成成本",
-            "DEM 本身就是成本栅格",
-        ])
-        fr = QFormLayout()
-        fr.setContentsMargins(0, 6, 0, 0)
-        fr.addRow("数据类型：", self.cmb_source)
-        v_data.addLayout(fr)
 
         layout.addWidget(g_data)
 
@@ -176,9 +163,28 @@ class AdaptiveLCPDialog(QDialog):
         # ---------- ③ 求解 ----------
         g_solve = QGroupBox("③ 求解")
         f_solve = QFormLayout(g_solve)
+
         self.cmb_pref = QComboBox()
         self.cmb_pref.addItems(["自动", "快速", "平衡", "高精度"])
         f_solve.addRow("模式：", self.cmb_pref)
+
+        # --- 新增：成本阈值（超过则禁行） ---
+        self.chk_max_cost = QCheckBox("成本超过阈值时视为禁行")
+        self.spin_max_cost = QDoubleSpinBox()
+        self.spin_max_cost.setRange(0.0, 1e9)
+        self.spin_max_cost.setDecimals(2)
+        self.spin_max_cost.setValue(10.0)
+        self.spin_max_cost.setMinimumWidth(110)
+        self.spin_max_cost.setEnabled(False)
+        self.chk_max_cost.toggled.connect(self.spin_max_cost.setEnabled)
+
+        row_thr = QHBoxLayout()
+        row_thr.addWidget(self.chk_max_cost)
+        row_thr.addWidget(QLabel("阈值 ="))
+        row_thr.addWidget(self.spin_max_cost)
+        f_solve.addRow("", row_thr)
+        # --- 新增结束 ---
+
         layout.addWidget(g_solve)
         self._input_groups = (g_data, g_pts, g_solve)
 
@@ -235,7 +241,7 @@ class AdaptiveLCPDialog(QDialog):
 
     def _browse_file(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "选择 DEM / 成本栅格",
+            self, "选择已计算好的成本栅格",
             self._last_dir,
             "栅格文件 (*.tif *.tiff *.img *.vrt *.asc);;所有文件 (*.*)",
         )
@@ -273,19 +279,19 @@ class AdaptiveLCPDialog(QDialog):
 
     # ==================== 图层下拉 ====================
     def _refresh_layers(self):
-        keep = self.cmb_dem.currentData()
-        self.cmb_dem.clear()
+        keep = self.cmb_cost_layer.currentData()
+        self.cmb_cost_layer.clear()
         n = 0
         for lyr in QgsProject.instance().mapLayers().values():
             if isinstance(lyr, QgsRasterLayer):
-                self.cmb_dem.addItem(lyr.name(), lyr.id())
+                self.cmb_cost_layer.addItem(lyr.name(), lyr.id())
                 n += 1
         if n == 0:
-            self.cmb_dem.addItem("（项目中无栅格图层）", None)
+            self.cmb_cost_layer.addItem("（项目中无栅格图层）", None)
         elif keep:
-            idx = self.cmb_dem.findData(keep)
+            idx = self.cmb_cost_layer.findData(keep)
             if idx >= 0:
-                self.cmb_dem.setCurrentIndex(idx)
+                self.cmb_cost_layer.setCurrentIndex(idx)
 
     def showEvent(self, ev):
         super().showEvent(ev)
@@ -294,7 +300,7 @@ class AdaptiveLCPDialog(QDialog):
     def _resolve_current_raster(self):
         """返回 QgsRasterLayer，失败抛 ValueError。"""
         if self.radio_project.isChecked():
-            lid = self.cmb_dem.currentData()
+            lid = self.cmb_cost_layer.currentData()
             if not lid:
                 raise ValueError("项目中还没有栅格图层，请切换到「本地文件」浏览选择")
             lyr = QgsProject.instance().mapLayer(lid)
@@ -304,7 +310,7 @@ class AdaptiveLCPDialog(QDialog):
 
         path = self.edit_path.text().strip()
         if not path:
-            raise ValueError("请先点「浏览…」选择 DEM 文件")
+            raise ValueError("请先点「浏览…」选择成本栅格文件")
         if not os.path.exists(path):
             raise ValueError(f"文件不存在：{path}")
         return self._ensure_layer_in_project(path)
@@ -334,12 +340,12 @@ class AdaptiveLCPDialog(QDialog):
         else:
             self.lbl_candidates.setText(f"已选 {count} 个候选入口")
 
-    def _entries_for_grid(self, dem, grid, single_entry):
+    def _entries_for_grid(self, cost_layer, grid, single_entry):
         mode = self.cmb_entry_mode.currentIndex()
         if mode == 0:
             return [single_entry]
 
-        if self._entry_points and self._candidate_layer_id != dem.id():
+        if self._entry_points and self._candidate_layer_id != cost_layer.id():
             raise ValueError("栅格已切换，请清空并重新选入口。")
 
         if mode == 1:
@@ -357,7 +363,7 @@ class AdaptiveLCPDialog(QDialog):
 
     def _pick_from_canvas(self, target: str):
         try:
-            dem = self._resolve_current_raster()
+            cost_layer = self._resolve_current_raster()
         except ValueError as e:
             QMessageBox.warning(self, "无栅格", str(e))
             return
@@ -367,7 +373,7 @@ class AdaptiveLCPDialog(QDialog):
         tool = QgsMapToolEmitPoint(canvas)
         self._pending_tool = tool
         self._pending_target = target
-        self._pending_layer = dem
+        self._pending_layer = cost_layer
         tool.canvasClicked.connect(self._on_canvas_clicked)
         canvas.setMapTool(tool)
 
@@ -413,11 +419,11 @@ class AdaptiveLCPDialog(QDialog):
 
     def _auto_fill_ends(self):
         try:
-            dem = self._resolve_current_raster()
+            cost_layer = self._resolve_current_raster()
         except ValueError as e:
             QMessageBox.warning(self, "无栅格", str(e))
             return
-        ext = dem.extent()
+        ext = cost_layer.extent()
         xmin, xmax = ext.xMinimum(), ext.xMaximum()
         ymin, ymax = ext.yMinimum(), ext.yMaximum()
         x0 = xmin + (xmax - xmin) * 0.30
@@ -482,44 +488,38 @@ class AdaptiveLCPDialog(QDialog):
 
     def _do_run(self):
         # ---- 0. 参数 ----
-        dem = self._resolve_current_raster()
+        cost_layer = self._resolve_current_raster()
         pref_map = {"自动": "auto", "快速": "fast", "平衡": "balanced", "高精度": "precise"}
         pref = pref_map[self.cmb_pref.currentText()]
-        direct_cost = (self.cmb_source.currentText() == "DEM 本身就是成本栅格")
-        _log(f"=== 开始 ===\nDEM={dem.name()} 尺寸={dem.width()}x{dem.height()} "
-             f"模式={pref} 直读成本={direct_cost}")
+        _log(f"=== 开始 ===\n成本栅格={cost_layer.name()} "
+             f"尺寸={cost_layer.width()}x{cost_layer.height()} 模式={pref}")
         self._progress_set(0, "初始化…")
 
         entry = (self.spin_ex.value(), self.spin_ey.value())
         exit_ = (self.spin_xx.value(), self.spin_xy.value())
 
-        # ---- 1. 数据准备（坡度 / 直读） ----
-        if direct_cost:
-            grid = self._stage("读取成本栅格", 0, 25,
-                               lambda: load_cost_layer(dem))
-            slope = gt = crs_wkt = None
-        else:
-            def _do_slope():
-                s, g, c = slope_as_array(dem)
-                v = np.isfinite(s)
-                if not v.any():
-                    raise ValueError("坡度结果全部无效，DEM 可能全是 NoData")
-                _log(f"坡度 min={float(s[v].min()):.3f} "
-                     f"max={float(s[v].max()):.3f} mean={float(s[v].mean()):.3f}")
-                return s, g, c
+        # ---- 1. 读取成本栅格 ----
+        grid = self._stage("读取成本栅格", 0, 45,
+                           lambda: load_cost_layer(cost_layer))
 
-            slope, gt, crs_wkt = self._stage("坡度计算", 0, 35, _do_slope)
-            grid = self._stage("成本构建", 38, 48,
-                               lambda: build_c0_from_dem(slope, gt, crs_wkt=crs_wkt))
-            finite = np.isfinite(grid.cost)
-            if not finite.any():
-                raise ValueError("成本栅格全部不可通行")
-            _log(f"成本 min={float(grid.cost[finite].min()):.3f} "
-                 f"max={float(grid.cost[finite].max()):.3f} "
-                 f"有效像元={int(finite.sum())}")
-
+        # ---- 1.5 成本阈值过滤（可选） ----
+        max_cost = self.spin_max_cost.value() if self.chk_max_cost.isChecked() else None
+        if max_cost is not None:
+            before_finite = int(np.isfinite(grid.cost).sum())
+            grid = self._stage(
+                "阈值过滤", 45, 52,
+                lambda: apply_cost_threshold(grid, max_cost),
+            )
+            after_finite = int(np.isfinite(grid.cost).sum())
+            _log(threshold_summary(grid, max_cost))
+            if after_finite == 0:
+                raise ValueError(
+                    f"阈值 {max_cost:g} 把所有像元都判为禁行，"
+                    f"请把阈值调高或取消勾选。"
+                )
+            _log(f"阈值过滤：可通行 {before_finite:,} → {after_finite:,}")
         # ---- 2. 求解 ----
-        entries = self._entries_for_grid(dem, grid, entry)
+        entries = self._entries_for_grid(cost_layer, grid, entry)
         _log(f"候选入口数={len(entries)} 出口={exit_}")
         problem = PathProblem(grid=grid, entries=entries, exits=[exit_], preference=pref)
         solver_name = select_solver(problem)
@@ -534,41 +534,22 @@ class AdaptiveLCPDialog(QDialog):
             self._stage_times["路径求解"] = time.perf_counter() - t_solve
 
         if not result.ok:
-            self._progress_set(48, f"求解失败：{result.message}")
+            self._progress_set(55, f"求解失败：{result.message}")
             raise RuntimeError(result.message or "未找到可行路径")
         self._progress_set(85, f"路径求解 完成（{_fmt(self._stage_times['路径求解'])}）")
 
         # ---- 3. 输出 ----
-        def _write_all():
-            if not direct_cost:
-                import tempfile
-                out_dir = tempfile.mkdtemp(prefix="adaptive_lcp_")
-                sp = os.path.join(out_dir, "slope_deg.tif")
-                cp = os.path.join(out_dir, "cost.tif")
-                write_raster(slope, gt, crs_wkt, sp, name="slope_deg")
-                write_raster(grid.cost, grid.gt, crs_wkt, cp, name="cost")
-                load_raster_to_qgis(sp, "slope_deg")
-                load_raster_to_qgis(cp, "cost")
-                _log(f"已写出 {sp} / {cp}")
-            result_to_layer(result, grid.crs_wkt, name=f"path_{result.solver}")
-            _log(f"已添加路径图层 path_{result.solver}")
-
-        self._stage("结果输出", 85, 100, _write_all)
+        layer_name = f"path_{result.solver}"
+        self._stage("结果输出", 85, 100,
+                    lambda: result_to_layer(result, grid.crs_wkt, name=layer_name))
+        _log(f"已添加路径图层 {layer_name}")
 
         # ---- 4. 汇总 ----
         total = time.perf_counter() - self._t0
-        self._show_summary(result, total, direct_cost)
+        self._show_summary(result, total)
 
-    def _show_summary(self, result, total: float, direct_cost: bool):
-        st = self._stage_times
-        rows = []
-        if not direct_cost:
-            rows.append(("坡度计算", st.get("坡度计算", 0.0)))
-            rows.append(("成本构建", st.get("成本构建", 0.0)))
-        else:
-            rows.append(("读取成本", st.get("读取成本栅格", 0.0)))
-        rows.append(("路径求解", st.get("路径求解", 0.0)))
-        rows.append(("结果输出", st.get("结果输出", 0.0)))
+    def _show_summary(self, result, total: float):
+        rows = self._stage_times.items()
 
         detail = " &nbsp;|&nbsp; ".join(
             f"{k} <b>{_fmt(v)}</b>" for k, v in rows

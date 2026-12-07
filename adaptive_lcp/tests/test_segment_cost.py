@@ -54,3 +54,50 @@ def test_two_solvers_charge_same_cost_for_same_segment():
         result = get_solver(name).solve(problem)
         assert result.ok
         assert result.total_cost == 2.0
+def test_threshold_makes_expensive_cells_impassable():
+    """阈值 5.0：成本 10 的格子被禁行，路径必须绕开它。"""
+    import numpy as np
+    from adaptive_lcp.core.cost.cost_builder import apply_cost_threshold
+
+    # 3x3 成本场，中间一格非常贵
+    cost = np.full((3, 3), 1.0, dtype=np.float32)
+    cost[1, 1] = 10.0
+    grid = CostGrid(cost=cost, gt=GeoTransform(0.0, 1.0, 3.0, -1.0))
+
+    apply_cost_threshold(grid, 5.0)
+    assert np.isposinf(grid.cost[1, 1])
+
+    result = get_solver("any_angle").solve(
+        PathProblem(grid, [(0.5, 0.5)], [(2.5, 2.5)])
+    )
+    assert result.ok, result.message
+    assert all(
+        line_of_sight(start, end, grid)
+        for start, end in zip(result.path, result.path[1:])
+    )
+
+
+def test_threshold_zero_blocks_everything():
+    """阈值 0 → 全禁行 → 走不到。"""
+    import numpy as np
+    from adaptive_lcp.core.cost.cost_builder import apply_cost_threshold
+
+    cost = np.ones((5, 5), dtype=np.float32)
+    grid = CostGrid(cost=cost, gt=GeoTransform(0.0, 1.0, 5.0, -1.0))
+    apply_cost_threshold(grid, 0.0)
+    r = get_solver("astar").solve(
+        PathProblem(grid, [(0.5, 0.5)], [(4.5, 4.5)])
+    )
+    assert not r.ok
+
+
+def test_threshold_boundary_equal_value_still_passable():
+    """cost == 阈值 时可通行（开区间语义）。"""
+    import numpy as np
+    from adaptive_lcp.core.cost.cost_builder import apply_cost_threshold
+
+    cost = np.full((3, 3), 2.0, dtype=np.float32)
+    grid = CostGrid(cost=cost, gt=GeoTransform(0.0, 1.0, 3.0, -1.0))
+    apply_cost_threshold(grid, 2.0)
+    # 全部 cost=2.0，阈值=2.0，没有格子超过 → 全部可通行
+    assert np.isfinite(grid.cost).all()
