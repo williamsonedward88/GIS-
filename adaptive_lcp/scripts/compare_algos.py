@@ -22,18 +22,22 @@ SAMPLE_DIR = Path(__file__).resolve().parents[2] / "real"
 
 
 def count_turns(path, angle_thresh_deg=5.0):
-    if len(path) < 3:
-        return 0
+    """统计相邻非零长度线段之间超过阈值的转角。"""
     turns = 0
-    for i in range(1, len(path) - 1):
+    previous_angle = None
+    for i in range(1, len(path)):
         x0, y0 = path[i - 1]
         x1, y1 = path[i]
-        x2, y2 = path[i + 1]
-        a1 = math.atan2(y1 - y0, x1 - x0)
-        a2 = math.atan2(y2 - y1, x2 - x1)
-        d = abs((a2 - a1 + math.pi) % (2 * math.pi) - math.pi)
-        if math.degrees(d) > angle_thresh_deg:
-            turns += 1
+        dx, dy = x1 - x0, y1 - y0
+        if dx == 0 and dy == 0:
+            continue
+
+        angle = math.atan2(dy, dx)
+        if previous_angle is not None:
+            delta = abs((angle - previous_angle + math.pi) % (2 * math.pi) - math.pi)
+            if math.degrees(delta) > angle_thresh_deg:
+                turns += 1
+        previous_angle = angle
     return turns
 
 
