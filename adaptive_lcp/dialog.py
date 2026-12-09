@@ -165,7 +165,7 @@ class AdaptiveLCPDialog(QDialog):
         f_solve = QFormLayout(g_solve)
 
         self.cmb_pref = QComboBox()
-        self.cmb_pref.addItems(["自动", "快速", "平衡", "高精度"])
+        self.cmb_pref.addItems(["自动", "快速", "平衡", "高精度", "迪杰斯特拉（基准）"])
         f_solve.addRow("模式：", self.cmb_pref)
 
         # --- 新增：成本阈值（超过则禁行） ---
@@ -489,7 +489,10 @@ class AdaptiveLCPDialog(QDialog):
     def _do_run(self):
         # ---- 0. 参数 ----
         cost_layer = self._resolve_current_raster()
-        pref_map = {"自动": "auto", "快速": "fast", "平衡": "balanced", "高精度": "precise"}
+        pref_map = {
+            "自动": "auto", "快速": "fast", "平衡": "balanced", "高精度": "precise",
+            "迪杰斯特拉（基准）": "dijkstra",
+        }
         pref = pref_map[self.cmb_pref.currentText()]
         _log(f"=== 开始 ===\n成本栅格={cost_layer.name()} "
              f"尺寸={cost_layer.width()}x{cost_layer.height()} 模式={pref}")

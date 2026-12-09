@@ -3,6 +3,9 @@ from __future__ import annotations
 
 def select_solver(problem) -> str:
     pref = problem.preference
+    if pref == "dijkstra":
+        return "dijkstra"
+
     grid = problem.grid
     n = grid.n_valid
 

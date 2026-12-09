@@ -63,6 +63,7 @@ def build_edge_tables(grid, direction_model=None):
 
 class AStarSolver(Solver):
     name = "astar"
+    use_heuristic = True
 
     def solve(self, problem: PathProblem) -> PathResult:
         t0 = time.perf_counter()
@@ -93,9 +94,12 @@ class AStarSolver(Solver):
         tables = build_edge_tables(grid, dm)
         goal_cells = {to_cell(x, y) for (x, y) in goals}
         goal_pts = [gt.pixel_to_world(c, r) for (r, c) in goal_cells]
-        cmin = grid.min_cost if _is_identity_direction(dm) else 0.0
+        cmin = grid.min_cost if self.use_heuristic and _is_identity_direction(dm) else 0.0
 
-        if len(goal_pts) == 1:
+        if cmin == 0.0:
+            def h(r, c):
+                return 0.0
+        elif len(goal_pts) == 1:
             gx, gy = goal_pts[0]
             def h(r, c):
                 x, y = gt.pixel_to_world(c, r)

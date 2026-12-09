@@ -59,7 +59,7 @@ class PathProblem:
     entries: list[tuple[float, float]]
     exits: list[tuple[float, float]]
     direction_model: Optional[object] = None
-    preference: str = "auto"   # auto | fast | balanced | precise
+    preference: str = "auto"   # auto | fast | balanced | precise | dijkstra
 
 
 @dataclass
